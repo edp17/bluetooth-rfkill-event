@@ -1272,6 +1272,10 @@ int main(int argc, char **argv)
                         if (attach_hci())
                         {
                             INFO("Patcher started");
+
+                            /* Unblock Bluetooth interfaces only after a new attachment. */
+                            if (hci_dev_registered)
+                                rfkill_bluetooth_control(FALSE);
                         }
                         else
                         {
@@ -1280,9 +1284,6 @@ int main(int argc, char **argv)
                         }
                     }
 
-                    /* force to unblock also the bluetooth hci rfkill interface if hci device was registered */
-                    if (hci_dev_registered)
-                        rfkill_bluetooth_control(FALSE);
 		    INFO("BT enabled");
                 }
                 else if (s->type == BT_HCI && hci_dev_registered)
