@@ -328,18 +328,39 @@ static const char *type2string(enum rfkill_type type)
 #define PIPE_READ 0
 #define PIPE_WRITE 1
 
+static void reap_exited_children(void)
+{
+    int status;
+    pid_t pid;
+
+    do {
+        pid = waitpid(-1, &status, WNOHANG);
+        if (pid > 0)
+            DEBUG("Reaped deferred child %d", pid);
+    } while (pid > 0 || (pid < 0 && errno == EINTR));
+}
+
 static int terminate(pid_t pid)
 {
-    int r = W_EXITCODE(EXIT_FAILURE, 0);
+    int i, status;
+    pid_t r;
 
-    if (kill(pid, SIGKILL) < 0) {
-	WARN("Cannot kill pid %d: %s(%d)", pid, strerror(errno), errno);
-    } else {
-	DEBUG("Marking pid %d as killed.", pid);
-	r = W_EXITCODE(0, SIGKILL);
+    if (kill(pid, SIGKILL) < 0 && errno != ESRCH)
+        WARN("Cannot kill pid %d: %s", pid, strerror(errno));
+
+    for (i = 0; i < 20; i++) {
+        r = waitpid(pid, &status, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD))
+            return W_EXITCODE(0, SIGKILL);
+        if (r < 0 && errno != EINTR) {
+            WARN("Cannot reap pid %d: %s", pid, strerror(errno));
+            break;
+        }
+        usleep(100 * 1000);
     }
 
-    return r;
+    WARN("Child %d not yet reaped; deferring cleanup", pid);
+    return W_EXITCODE(0, SIGKILL);
 }
 
 static int system_timeout(char *cmd)
@@ -349,9 +370,18 @@ static int system_timeout(char *cmd)
     };
     int i, j;
     pid_t child;
+    gchar **argv = NULL;
+    GError *parse_error = NULL;
     int r = W_EXITCODE(EXIT_FAILURE, 0);
 
+    reap_exited_children();
     DEBUG("command %s timeout %d", cmd, main_opts.exec_timeout);
+
+    if (!g_shell_parse_argv(cmd, NULL, &argv, &parse_error)) {
+        WARN("Cannot parse command: %s", parse_error->message);
+        g_error_free(parse_error);
+        goto out;
+    }
 
     if (pipe(pipes[0]) < 0 ||
 	pipe(pipes[1]) < 0 ||
@@ -379,16 +409,11 @@ static int system_timeout(char *cmd)
 	goto out;
 
     } else if (child == 0) {
-	char *argv[4] = {
-	    "/bin/sh",
-	    "-c",
-	    cmd,
-	    NULL
-	};
 
 	close(pipes[0][PIPE_WRITE]);
 	close(pipes[1][PIPE_READ]);
 	close(pipes[2][PIPE_READ]);
+        pipes[0][PIPE_WRITE] = pipes[1][PIPE_READ] = pipes[2][PIPE_READ] = -1;
 
 	if (dup2(pipes[0][PIPE_READ], 0) < 0 ||
 	    dup2(pipes[1][PIPE_WRITE], 1) < 0 ||
@@ -398,13 +423,19 @@ static int system_timeout(char *cmd)
 	    exit(EXIT_FAILURE);
 	}
 
-	if (execv("/bin/sh", argv) < 0) {
+	/* Close the original pipe descriptors after dup2(). */
+        for (i = 0; i < 3; i++)
+            for (j = 0; j < 2; j++)
+                if (pipes[i][j] > STDERR_FILENO)
+                    close(pipes[i][j]);
+
+	if (execvp(argv[0], argv) < 0) {
 	    WARN("Can't execute command '%s': %s(%d)",
 		 cmd, strerror(errno), errno);
 	    exit(EXIT_FAILURE);
 	}
 
-	/* NOTREACHED -- execv won't return on success */
+	/* NOTREACHED -- execvp won't return on success */
 
     } else {
 	struct timeval stop;
@@ -452,8 +483,8 @@ static int system_timeout(char *cmd)
 
 	    if (main_opts.exec_timeout) {
 		unsigned long long delay_usec =
-		    1000000*stop.tv_sec + stop.tv_usec -
-		    1000000*now.tv_sec - now.tv_usec;
+		    1000000ULL*stop.tv_sec + stop.tv_usec -
+		    1000000ULL*now.tv_sec - now.tv_usec;
 		if (delay_usec > 1000000)
 		    delay_usec = 1000000;
 		delay.tv_sec = delay_usec/1000000;
@@ -523,6 +554,7 @@ out:
 	    if (pipes[i][j] >= 0)
 		close(pipes[i][j]);
 
+    g_strfreev(argv);
     return r;
 }
 
@@ -891,43 +923,121 @@ void read_config(char* file)
         g_key_file_unref(config);
 }
 
+static int patcher_processes(int sig)
+{
+    GDir *dir;
+    const gchar *entry;
+    char comm[16];
+    int count = 0;
+
+    if (!hciattach[0])
+        return 0;
+
+    reap_exited_children();
+    snprintf(comm, sizeof(comm), "%.15s", hciattach);
+    dir = g_dir_open("/proc", 0, NULL);
+    if (!dir) {
+        ERROR("Cannot inspect /proc for patcher processes");
+        return -1;
+    }
+
+    while ((entry = g_dir_read_name(dir)) != NULL) {
+        char *end, *open_paren, *close_paren, *stat = NULL;
+        char path[128];
+        char state;
+        long pid = strtol(entry, &end, 10);
+
+        if (!*entry || *end || pid <= 1 || pid > INT_MAX)
+            continue;
+
+        snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+        if (!g_file_get_contents(path, &stat, NULL, NULL))
+            continue;
+
+        open_paren = strchr(stat, '(');
+        close_paren = strrchr(stat, ')');
+        if (!open_paren || !close_paren || close_paren <= open_paren ||
+            close_paren[1] != ' ' || close_paren[2] == '\0') {
+            g_free(stat);
+            continue;
+        }
+
+        state = close_paren[2];
+        *close_paren = '\0';
+        if (strcmp(open_paren + 1, comm) != 0 ||
+            state == 'Z' || state == 'X' || state == 'x') {
+            g_free(stat);
+            continue;
+        }
+        g_free(stat);
+
+        {
+            gchar *cmdline = NULL;
+            gsize length = 0;
+            snprintf(path, sizeof(path), "/proc/%ld/cmdline", pid);
+            if (g_file_get_contents(path, &cmdline, &length, NULL) &&
+                length && cmdline[0]) {
+                gchar *base = g_path_get_basename(cmdline);
+                gboolean match = !strcmp(base, hciattach);
+                g_free(base);
+                g_free(cmdline);
+                if (!match)
+                    continue;
+            } else {
+                g_free(cmdline);
+            }
+        }
+
+        count++;
+        if (sig) {
+            INFO("Sending signal %d to patcher pid %ld (state %c)",
+                 sig, pid, state);
+            if (kill((pid_t)pid, sig) < 0 && errno != ESRCH)
+                WARN("Cannot signal patcher pid %ld: %s", pid, strerror(errno));
+        }
+    }
+
+    g_dir_close(dir);
+    return count;
+}
+
 gboolean is_patcher_up()
 {
-    char cmd[PATH_MAX * 2];
-    int r;
+    /* On inspection failure, do not risk starting a second patcher. */
+    return patcher_processes(0) != 0;
+}
 
-    DEBUG("");
+static gboolean wait_patcher_gone(void)
+{
+    int i;
 
-    snprintf(cmd, sizeof(cmd), "pidof %s", hciattach);
-
-    r = system_timeout(cmd);
-    if (WIFEXITED(r) && !WEXITSTATUS(r)) {
-        INFO("%s process is up", hciattach);
-        return TRUE;
-    } else {
-        INFO("No %s process to be found", hciattach);
+    for (i = 0; i < 20; i++) {
+        if (patcher_processes(0) == 0)
+            return TRUE;
+        usleep(100 * 1000);
     }
-    return FALSE;
+    return patcher_processes(0) == 0;
 }
 
 void free_hci()
 {
-    char cmd[PATH_MAX * 2];
-    int r;
+    int count = patcher_processes(SIGTERM);
 
-    DEBUG("");
-
-    snprintf(cmd, sizeof(cmd), "pidof %s", hciattach);
-
-    r = system_timeout(cmd);
-    if (WIFEXITED(r) && !WEXITSTATUS(r)) {
-        snprintf(cmd, sizeof(cmd), "killall --wait %s", hciattach);
-        r = system_timeout(cmd);
-        INFO("killing %s %s", hciattach,
-             (WIFEXITED(r) && !WEXITSTATUS(r)) ? "succeeded" : "failed");
-    } else {
-        INFO("No %s process to be found", hciattach);
+    if (count == 0)
+        return;
+    if (count < 0)
+        return;
+    if (wait_patcher_gone()) {
+        INFO("Patcher stopped");
+        return;
     }
+
+    WARN("Patcher did not exit after SIGTERM; escalating to SIGKILL");
+    patcher_processes(SIGKILL);
+    if (!wait_patcher_gone())
+        ERROR("Live patcher remains after SIGKILL; refusing a second attachment");
+    else
+        INFO("Patcher stopped after SIGKILL");
 }
 
 static gboolean hci_present(void)
@@ -1232,7 +1342,7 @@ int main(int argc, char **argv)
 
     /* this code is ispired by rfkill source code */
 
-    fd = open("/dev/rfkill", O_RDONLY);
+    fd = open("/dev/rfkill", O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         FATAL("Can't open RFKILL control device (%s/%d)",
               strerror(errno), errno);
@@ -1243,7 +1353,10 @@ int main(int argc, char **argv)
     p.events = POLLIN | POLLHUP;
 
     while (1) {
-        n = poll(&p, 1, -1);
+        reap_exited_children();
+        n = poll(&p, 1, 1000);
+        if (n < 0 && errno == EINTR)
+            continue;
         if (n < 0) {
             FATAL("Failed to poll RFKILL control device (%s/%d)",
                   strerror(errno), errno);
