@@ -475,7 +475,8 @@ static int system_timeout(char *cmd)
 		break;
 
 	    default:
-		if (FD_ISSET(pipes[1][PIPE_READ], &readfds)) {
+		if (pipes[1][PIPE_READ] >= 0 &&
+            FD_ISSET(pipes[1][PIPE_READ], &readfds)) {
 		    n = read(pipes[1][PIPE_READ], buf, PIPE_BUF);
 		    if (n > 0)
 			DEBUG("pid %d: %.*s", child, n, buf);
@@ -486,7 +487,8 @@ static int system_timeout(char *cmd)
 		    }
 		}
 
-		if (FD_ISSET(pipes[2][PIPE_READ], &readfds)) {
+		if (pipes[2][PIPE_READ] >= 0 &&
+            FD_ISSET(pipes[2][PIPE_READ], &readfds)) {
 		    n = read(pipes[2][PIPE_READ], buf, PIPE_BUF);
 		    if (n > 0)
 			DEBUG("pid %d: %.*s", child, n, buf);
@@ -928,6 +930,26 @@ void free_hci()
     }
 }
 
+static gboolean hci_present(void)
+{
+    return g_file_test("/sys/class/bluetooth/hci0",
+                       G_FILE_TEST_EXISTS);
+}
+
+static gboolean wait_hci_state(gboolean present)
+{
+    int i;
+
+    for (i = 0; i < 20; i++) {
+        if (hci_present() == present)
+            return TRUE;
+
+        usleep(100 * 1000);
+    }
+
+    return hci_present() == present;
+}
+
 gboolean attach_hci()
 {
     char hci_execute[PATH_MAX * 2];
@@ -943,13 +965,23 @@ gboolean attach_hci()
     INFO("executing %s %s", hci_execute,
          patcher_started ? "succeeded" : "failed");
 
-    if (!WIFEXITED(r) || WEXITSTATUS(r))
-        FATAL("Failed to execute %s, exiting", hci_execute);
+    hci_dev_registered = FALSE;
 
-    /* remember if hci device has been registered (in case conf file is changed) */
-    hci_dev_registered = main_opts.enable_hci;
+    if (!patcher_started) {
+        ERROR("Patcher execution failed");
+        return FALSE;
+    }
 
-    return patcher_started;
+    if (main_opts.enable_hci) {
+        if (!wait_hci_state(TRUE)) {
+            ERROR("Patcher exited successfully but HCI is missing");
+            return FALSE;
+        }
+
+        hci_dev_registered = TRUE;
+    }
+
+    return TRUE;
 }
 
 void up_hci(int hci_idx)
@@ -1031,31 +1063,33 @@ void up_hci(int hci_idx)
    - 'rfkill block bluetooth' and then
    - 'rfkill unblock 2'
    once hci bluetooth is registered back it will be blocked */
-void rfkill_bluetooth_control(gboolean block)
+static gboolean rfkill_set_index(unsigned int idx,
+                                 gboolean block)
 {
     int fd;
+    gboolean ok;
     struct rfkill_event event;
 
-    DEBUG("");
-
     fd = open("/dev/rfkill", O_RDWR | O_CLOEXEC);
-    if (fd < 0)
-    {
-        ERROR("fail to open rfkill interface (%s/%d)",
-              strerror(errno), errno);
-        return;
+    if (fd < 0) {
+        ERROR("Cannot open rfkill interface: %s",
+              strerror(errno));
+        return FALSE;
     }
-    memset(&event, 0, sizeof(event));
-    event.op = RFKILL_OP_CHANGE_ALL;
-    event.type = RFKILL_TYPE_BLUETOOTH;
-    event.soft = block;
-    if (write(fd, &event, sizeof(event)) < 0)
-    {
-        ERROR("fail to unblock rfkill bluetooth (%s/%d)",
-              strerror(errno), errno);
-    }
-    close(fd);
 
+    memset(&event, 0, sizeof(event));
+    event.idx = idx;
+    event.type = RFKILL_TYPE_BLUETOOTH;
+    event.op = RFKILL_OP_CHANGE;
+    event.soft = block;
+
+    ok = write(fd, &event, sizeof(event)) == sizeof(event);
+
+    if (!ok)
+        ERROR("Failed to change rfkill index %u", idx);
+
+    close(fd);
+    return ok;
 }
 
 static int rfkill_switch_add(struct rfkill_event *event)
@@ -1256,68 +1290,100 @@ int main(int argc, char **argv)
         case RFKILL_OP_ADD:
         case RFKILL_OP_CHANGE:
         case RFKILL_OP_CHANGE_ALL:
-            if (event.soft == 0 && event.hard == 0)
-	    {
-                if (s->type == BT_PWR)
-                {
-                    /* if unblock is for power interface: download patch and eventually register hci device */
-                    INFO("BT power driver unblocked");
 
-                    if (is_patcher_up())
-                    {
-                        INFO("Patcher already started");
-                    }
-                    else
-                    {
-                        if (attach_hci())
-                        {
-                            INFO("Patcher started");
+            if (s->type == BT_PWR) {
 
-                            /* Unblock Bluetooth interfaces only after a new attachment. */
-                            if (hci_dev_registered)
-                                rfkill_bluetooth_control(FALSE);
-                        }
-                        else
-                        {
-                            INFO("Patcher cannot be started");
-                            break;
-                        }
-                    }
+                if (event.soft || event.hard) {
+                    INFO("BT power driver blocked");
 
-		    INFO("BT enabled");
+                    free_hci();
+                    hci_dev_registered = FALSE;
+
+                    if (!wait_hci_state(FALSE))
+                        WARN("HCI device still registered after detach");
+
+                    INFO("BT disabled; daemon remains running");
+                    break;
                 }
-                else if (s->type == BT_HCI && hci_dev_registered)
-                {
+
+                INFO("BT power driver unblocked");
+
+                if (is_patcher_up()) {
+                    if (!main_opts.enable_hci || hci_present()) {
+                        hci_dev_registered = main_opts.enable_hci;
+                        INFO("Patcher already running");
+                        break;
+                    }
+
+                    WARN("Stale patcher process without HCI");
+                    free_hci();
+                }
+
+                hci_dev_registered = FALSE;
+
+                if (is_patcher_up() || !wait_hci_state(FALSE)) {
+                    ERROR("Previous Bluetooth attachment still active");
+                    rfkill_set_index(event.idx, TRUE);
+                    break;
+                }
+
+                /* Allow the controller to settle before initialization. */
+                sleep(3);
+
+                if (!attach_hci()) {
+                    ERROR("BT initialization failed; cleaning up");
+
+                    free_hci();
+                    hci_dev_registered = FALSE;
+
+                    if (!wait_hci_state(FALSE))
+                        WARN("HCI device remains after failed attachment");
+
+                    /* Return to OFF, rather than endlessly restarting. */
+                    rfkill_set_index(event.idx, TRUE);
+
+                    INFO("Waiting for next Bluetooth activation");
+                    break;
+                }
+
+                INFO("Patcher started");
+                INFO("BT enabled");
+
+            } else if (s->type == BT_HCI && hci_dev_registered) {
+
+                if (!event.soft && !event.hard) {
                     INFO("HCI unblocked");
-                    /* wait unblock on hci bluetooth interface and force device UP */
-		    if (main_opts.up_hci)
-			up_hci(s->hci.dev_id);
+
+                    if (main_opts.up_hci)
+                        up_hci(s->hci.dev_id);
+
+                } else if (event.op == RFKILL_OP_ADD &&
+                           event.soft && !event.hard) {
+
+                    /* Unblock only the newly registered HCI interface. */
+                    INFO("Unblocking new HCI rfkill index %u", event.idx);
+                    rfkill_set_index(event.idx, FALSE);
+
+                } else {
+                    INFO("HCI blocked");
                 }
             }
-            else if (s->type == BT_PWR && hci_dev_registered) // soft == 1 || hard == 1
-            {
-                /* for a block event on power interface force unblock of hci device interface */
-		INFO("BT power driver blocked");
-                //free_hci();
-                // Block also hci?
-                rfkill_bluetooth_control(TRUE);
-		INFO("BT disabled");
-		free_hci();
-		exit(1);
-            }
-            else if (s->type == BT_HCI && hci_dev_registered) // soft == 1 || hard == 1
-            {
-                INFO("HCI blocked");
+
+            break;
+
+        case RFKILL_OP_DEL:
+
+            if (s->type == BT_PWR) {
+                free_hci();
+                hci_dev_registered = FALSE;
+            } else if (s->type == BT_HCI && !hci_present()) {
+                hci_dev_registered = FALSE;
             }
 
-        break;
-        case RFKILL_OP_DEL:
-            /* in case pwr rfkill interface is removed, unregister hci dev if it was registered */
-//            if (s->type == BT_PWR && hci_dev_registered)
-//                free_hci();
-	    DEBUG("Removing rfkill switch %d from hash", event.idx);
-	    g_hash_table_remove(switch_hash, GINT_TO_POINTER(event.idx));
-	    break;
+            DEBUG("Removing rfkill switch %d from hash", event.idx);
+            g_hash_table_remove(switch_hash,
+                                GINT_TO_POINTER(event.idx));
+            break;
 
         default:
             continue;
